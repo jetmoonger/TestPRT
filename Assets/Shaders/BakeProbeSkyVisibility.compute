@@ -1,0 +1,61 @@
+#pragma kernel CSBakeSkyVisibility
+
+#define PI 3.14159265359
+#define FIXED_SCALE 100000.0
+#define THREADS_X 256
+#define SH_COEFF_COUNT 9
+
+TextureCube<float4> _WorldPosDepthCubemap;
+SamplerState sampler_point_clamp;
+
+RWStructuredBuffer<int> _SkyVisibilitySH;
+
+uint _TotalSamples;
+
+groupshared int g_SH[SH_COEFF_COUNT];
+
+#include "GI_SHCommon.hlsl"
+
+[numthreads(THREADS_X, 1, 1)]
+void CSBakeSkyVisibility(uint3 id : SV_DispatchThreadID, uint3 tid : SV_GroupThreadID)
+{
+    if (tid.x < SH_COEFF_COUNT)
+        g_SH[tid.x] = 0;
+
+    GroupMemoryBarrierWithGroupSync();
+
+    float weight = (4.0 * PI) / max(1.0, float(_TotalSamples));
+
+    for (uint sampleIndex = tid.x; sampleIndex < _TotalSamples; sampleIndex += THREADS_X)
+    {
+        float2 uv = GI_Hammersley(sampleIndex, _TotalSamples);
+        float3 dir = GI_UniformSphereSampleUnity(uv.x, uv.y);
+
+        float4 sampleData = _WorldPosDepthCubemap.SampleLevel(sampler_point_clamp, dir, 0);
+
+        float visibility = (sampleData.w < 0.0) ? 1.0 : 0.0;
+
+        float basis[SH_COEFF_COUNT];
+        basis[0] = GI_SHBasis(0,  0, dir);
+        basis[1] = GI_SHBasis(1, -1, dir);
+        basis[2] = GI_SHBasis(1,  0, dir);
+        basis[3] = GI_SHBasis(1,  1, dir);
+        basis[4] = GI_SHBasis(2, -2, dir);
+        basis[5] = GI_SHBasis(2, -1, dir);
+        basis[6] = GI_SHBasis(2,  0, dir);
+        basis[7] = GI_SHBasis(2,  1, dir);
+        basis[8] = GI_SHBasis(2,  2, dir);
+
+        [unroll]
+        for (int j = 0; j < SH_COEFF_COUNT; j++)
+        {
+            int v = (int)round(visibility * basis[j] * weight * FIXED_SCALE);
+            InterlockedAdd(g_SH[j], v);
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (tid.x < SH_COEFF_COUNT)
+        _SkyVisibilitySH[tid.x] = g_SH[tid.x];
+}
